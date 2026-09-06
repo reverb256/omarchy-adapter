@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.jkro.omarchy-adapter",
+  "name": "Omarchy Adapter",
+  "version": "1.0.0",
+  "author": "j_kro",
+  "license": "MIT",
+  "description": "Adapt Omarchy themes to Vesktop, Vencord, Equicord, and Equibop via Base16. Fetches upstream base16-discord CSS, inlines with template-substituted colors, deploys to all clients. Quattro-native template rendering.",
+  "homepage": "https://github.com/reverb256/omarchy-adapter",
+  "repository": "https://github.com/reverb256/omarchy-adapter",
+  "kinds": ["service"],
+  "entryPoints": {
+    "service": "Service.qml"
+  }
+}
