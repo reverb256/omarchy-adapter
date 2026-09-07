@@ -79,3 +79,17 @@ Via OpenRGB:
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Removing
+
+To uninstall:
+
+```bash
+omarchy plugin remove io.github.jkro.omarchy-adapter
+```
+
+What remains after removal:
+- **Kept**: None. The plugin writes no state outside the config paths it manages and does not register keyring entries, systemd units, or sudoers rules.
+- **Removed with the plugin**: the `10-vesktop.sh` and `11-rgb.sh` theme hooks from `~/.config/omarchy/hooks/theme-set.d/`, the template from `~/.config/omarchy/themed/`, and the `omarchy-rgb-mode` command from `~/.local/bin`.
+- **Not auto-removed**: the deployed `vencord.theme.css` in your Vencord client directories (`~/.config/vesktop/themes/`, etc.). Remove it there if you no longer want the theme applied.
+- **Persists**: `~/.config/omarchy/rgb-mode` (your RGB mode choice) is left in place. The upstream base16-discord CSS cache in `~/.local/state/omarchy/current/theme/` is removed by Omarchy's own theme-state cleanup.
