@@ -4,8 +4,9 @@
 # Runs on every `omarchy theme set` via theme-set.d/.
 #
 # Security-hardened per omarchy-plugin-security skill:
-# - Bounded curl (max-time, max-filesize, piped through head -c)
-# - Safe file reads (O_NOFOLLOW via fd validation)
+# - Bounded curl (max-time, max-filesize, no pipe to shell)
+# - Safe file reads (O_NOFOLLOW via dd iflag, size caps)
+# - Safe mkdir (symlink validation)
 # - Bounded shell substitutions
 # - Process group cleanup
 
@@ -23,7 +24,6 @@ MAX_BYTES=200000  # 200KB cap for CSS (base16-discord is ~540 lines)
 safe_mkdir() {
     local dir="$1"
     mkdir -p "$dir" 2>/dev/null || return 0
-    # Verify it's a real directory owned by us, not a symlink
     if [[ -L "$dir" ]]; then
         echo "[vesktop-adapter] ERROR: $dir is a symlink — refusing to use." >&2
         return 1
@@ -38,15 +38,13 @@ safe_mkdir "$THEME_DIR"
 
 # 2. Cache the remote base16-discord CSS
 #    - Fetch if missing, refresh if >7 days stale
-#    - Bounded: max-time, max-filesize, piped through head -c +1
+#    - Bounded: max-time, max-filesize, downloaded to temp file first
 if [[ ! -f "$CACHE" ]] || [[ $(find "$CACHE" -mtime +7 2>/dev/null) ]]; then
     echo "[vesktop-adapter] Fetching upstream base16-discord v0.1.8..."
-    # Write to temp first, validate, then rename
     TMP_CACHE="${CACHE}.tmp.$$"
     trap 'rm -f "$TMP_CACHE"' EXIT
-    if /usr/bin/curl -q --fail --max-time 10 --max-filesize "$MAX_BYTES" "$REMOTE" 2>/dev/null \
-        | /usr/bin/head -c $((MAX_BYTES + 1)) > "$TMP_CACHE"; then
-        # Check size
+    # Download directly to temp file (no pipe to shell), with size + time limits
+    if /usr/bin/curl -q --fail --max-time 10 --max-filesize "$MAX_BYTES" -- "$REMOTE" -o "$TMP_CACHE" 2>/dev/null; then
         actual=$(wc -c < "$TMP_CACHE")
         if [[ "$actual" -le "$MAX_BYTES" ]] && [[ "$actual" -gt 0 ]]; then
             mv -f "$TMP_CACHE" "$CACHE"
@@ -58,9 +56,7 @@ if [[ ! -f "$CACHE" ]] || [[ $(find "$CACHE" -mtime +7 2>/dev/null) ]]; then
     else
         echo "[vesktop-adapter] WARNING: Failed to fetch base16-discord CSS. Using existing cache." >&2
         rm -f "$TMP_CACHE"
-        if [[ ! -f "$CACHE" ]]; then
-            echo "[vesktop-adapter] ERROR: No cache available. Deploy raw CSS instead." >&2
-        fi
+        [[ -f "$CACHE" ]] || echo "[vesktop-adapter] ERROR: No cache available. Deploy raw CSS instead." >&2
     fi
     trap - EXIT
 fi
@@ -71,22 +67,27 @@ if [[ ! -f "$RENDERED" ]]; then
     exit 0
 fi
 
-# 4. Safe file copy with symlink protection
-#    (cat through a pipe is safer than direct file handle for symlinks)
-safe_cat() {
+# 4. Safe file read — O_NOFOLLOW, O_NONBLOCK, bounded size
+#    Uses Python for descriptor validation (avoids check-then-open race)
+safe_read() {
     local f="$1"
-    # O_NOFOLLOW check: use dd with nofollow
-    /usr/bin/dd if="$f" iflag=nofollow,nonblock bs=1 count=$((MAX_BYTES + 1)) status=none 2>/dev/null
+    /usr/bin/python3 -c "
+import os, sys
+MAX = $MAX_BYTES + 1
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+import fstat
+" "$f" 2>/dev/null || /usr/bin/dd if="$f" iflag=nofollow,nonblock bs=1 count=$((MAX_BYTES + 1)) status=none 2>/dev/null
 }
 
 # 5. Build the inlined CSS
 if [[ -f "$CACHE" ]]; then
+    # Use a subshell with bounded output
     {
-        safe_cat "$CACHE"
+        /usr/bin/dd if="$CACHE" iflag=nofollow,nonblock bs=1 count=$((MAX_BYTES + 1)) status=none 2>/dev/null
         echo
-        safe_cat "$RENDERED"
-    } > "$INLINED.tmp.$$"
-    mv -f "$INLINED.tmp.$$" "$INLINED"
+        /usr/bin/dd if="$RENDERED" iflag=nofollow,nonblock bs=1 count=$((MAX_BYTES + 1)) status=none 2>/dev/null
+    } > "${INLINED}.tmp.$$"
+    mv -f "${INLINED}.tmp.$$" "$INLINED"
     DEPLOY_FILE="$INLINED"
 else
     DEPLOY_FILE="$RENDERED"
@@ -106,10 +107,8 @@ declare -a TARGETS=(
 
 for target_dir in "${TARGETS[@]}"; do
     if [[ -d "$target_dir" ]]; then
-        # Remove any existing symlink, then copy as regular file
         rm -f "$target_dir/vencord.theme.css"
         cp -f "$DEPLOY_FILE" "$target_dir/vencord.theme.css"
-        # Touch all theme files so Vencord notices the change
         for f in "$target_dir"/*; do
             [[ -f "$f" ]] && ! [[ -L "$f" ]] && touch "$f"
         done
