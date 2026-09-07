@@ -5,7 +5,7 @@
   "version": "1.0.0",
   "author": "j_kro",
   "license": "MIT",
-  "description": "Adapt Omarchy themes to Vesktop, Vencord, Equicord, and Equibop via Base16. Fetches upstream base16-discord CSS, inlines with template-substituted colors, deploys to all clients. Quattro-native template rendering.",
+  "description": "Adapt Omarchy themes to Discord/Vencord/Vesktop and hardware RGB. Fetches base16-discord v0.1.8 (Discord 2025/2026 refresh), inlines template colors, deploys to all Vencord clients. Also drives OpenRGB via OmaRGB bridge with static/breathing/spectrum modes. Quattro-native.",
   "homepage": "https://github.com/reverb256/omarchy-adapter",
   "repository": "https://github.com/reverb256/omarchy-adapter",
   "kinds": ["service"],
