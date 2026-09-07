@@ -1,0 +1,35 @@
+#!/bin/bash
+# Toggle or set RGB mode for the Omarchy Adapter plugin.
+# Usage:
+#   omarchy-rgb-mode          # Cycles: static → breathing → spectrum → static...
+#   omarchy-rgb-mode static    # Set specific mode
+
+set -euo pipefail
+MODE_FILE="$HOME/.config/omarchy/rgb-mode"
+HOOK="$HOME/.config/omarchy/hooks/theme-set.d/11-rgb.sh"
+
+# Determine current mode
+current="static"
+[[ -f "$MODE_FILE" ]] && current=$(cat "$MODE_FILE" | tr -d '[:space:]')
+
+if [[ $# -ge 1 ]]; then
+    target="$1"
+else
+    # Cycle through modes
+    case "$current" in
+        static)   target="breathing" ;;
+        breathing) target="spectrum" ;;
+        spectrum) target="static" ;;
+        *)        target="static" ;;
+    esac
+fi
+
+echo "$target" > "$MODE_FILE"
+echo "RGB mode: $current → $target"
+
+# Apply immediately
+if [[ -x "$HOOK" ]]; then
+    bash "$HOOK" 2>&1 | grep -E "Mode:|→|Done"
+elif command -v openrgb &>/dev/null; then
+    bash "$HOOK" 2>&1 | grep -E "Mode:|→|Done"
+fi
