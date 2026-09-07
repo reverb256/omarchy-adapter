@@ -1,31 +1,41 @@
 #!/bin/bash
-# Omarchy Adapter — Vesktop/Vencord
-# Installs the template + hooklette, then deploys the initial theme.
+# Omarchy Adapter — Discord/Vencord + Hardware RGB
+# Installs templates, hooks, and the RGB toggle command.
 set -euo pipefail
 
 PLUGIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOME_THEMED="$HOME/.config/omarchy/themed"
 HOME_HOOKS="$HOME/.config/omarchy/hooks/theme-set.d"
+HOME_BIN="$HOME/.local/bin"
 
-echo "[vesktop-adapter] Installing..."
+echo "[omarchy-adapter] Installing..."
 
-# 1. Install template
+# 1. Install Vencord template
 mkdir -p "$HOME_THEMED"
 cp -f "$PLUGIN_DIR/assets/omarchy/vencord.theme.css.tpl" "$HOME_THEMED/vencord.theme.css.tpl"
-echo "[vesktop-adapter] Template installed → $HOME_THEMED/vencord.theme.css.tpl"
+echo "[omarchy-adapter] Vencord template → $HOME_THEMED/vencord.theme.css.tpl"
 
-# 2. Install hooklette
+# 2. Install theme-set hooks
 mkdir -p "$HOME_HOOKS"
 cp -f "$PLUGIN_DIR/hooks/theme-set.d/10-vesktop.sh" "$HOME_HOOKS/10-vesktop.sh"
-chmod +x "$HOME_HOOKS/10-vesktop.sh"
-echo "[vesktop-adapter] Hooklette installed → $HOME_HOOKS/10-vesktop.sh"
+cp -f "$PLUGIN_DIR/hooks/theme-set.d/11-rgb.sh" "$HOME_HOOKS/11-rgb.sh"
+chmod +x "$HOME_HOOKS/10-vesktop.sh" "$HOME_HOOKS/11-rgb.sh"
+echo "[omarchy-adapter] Hooks (Vencord + RGB) → $HOME_HOOKS/"
 
-# 3. Render + deploy via full theme-set cycle (not omarchy-theme-set-templates
-#    standalone — that requires next-theme/ staging dir that only omarchy-theme-set creates)
+# 3. Install RGB mode toggle command
+mkdir -p "$HOME_BIN"
+cp -f "$PLUGIN_DIR/bin/omarchy-rgb-mode" "$HOME_BIN/omarchy-rgb-mode"
+chmod +x "$HOME_BIN/omarchy-rgb-mode"
+echo "[omarchy-adapter] RGB toggle command → $HOME_BIN/omarchy-rgb-mode"
+
+# 4. Render + deploy via full theme-set cycle
 CURRENT_THEME="$(cat ~/.local/state/omarchy/current/theme.name 2>/dev/null || echo "Ethereal")"
 omarchy theme set "$CURRENT_THEME" 2>&1 || {
-    echo "[vesktop-adapter] Initial theme set failed — running hook directly"
+    echo "[omarchy-adapter] Initial theme set failed — running hooks directly"
     "$HOME_HOOKS/10-vesktop.sh"
+    "$HOME_HOOKS/11-rgb.sh"
 }
 
-echo "[vesktop-adapter] Done. Enable the theme in Vesktop → Settings → Vencord → Themes."
+echo "[omarchy-adapter] Done."
+echo "  • Discord: Enable 'vencord.theme.css' in Vesktop Settings → Vencord → Themes"
+echo "  • RGB: Run 'omarchy-rgb-mode' to toggle static/breathing/spectrum modes"
