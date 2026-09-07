@@ -5,12 +5,13 @@ import Quickshell.Io
 // Omarchy Adapter — Vesktop/Vencord service plugin
 // Ensures the Omarchy → Vesktop CSS bridge is installed and refreshed.
 //
-// Install mechanism: a template rendered by Omarchy's theme engine + a
-// symlink into Vesktop's themes/ directory. No Vencord plugin required —
-// pure CSS. The only Vesktop setting needed is enabling the theme once:
-// Settings → Vencord → Themes → "Omarchy Adapter".
+// This service does NOT auto-run the installer on activation (read-only requirement).
+// The user must run the installer manually once after enabling the plugin:
+//   omarchy plugin enable io.github.jkro.omarchy-adapter
+//   ~/.config/omarchy/plugins/io.github.jkro.omarchy-adapter/install.sh
 //
-// This service auto-runs the installer on shell start and on enable.
+// After that, the hook will run on every theme change.
+
 Item {
     id: root
 
@@ -27,7 +28,7 @@ Item {
         try { return decodeURIComponent(v) } catch (e) { return v }
     }
 
-    // Bounded output capture
+    // Bounded output capture (kept for if user runs installer manually)
     property string installerOutTail: ""
     property string installerErrTail: ""
 
@@ -38,6 +39,8 @@ Item {
         return lines.join("\n")
     }
 
+    // This function is left for if the user wants to call it manually
+    // e.g., via a DBus signal or a custom command, but not auto-activated.
     function ensureInstalled() {
         if (installer.running) return
         installer.command = ["bash", "-c",
@@ -70,12 +73,6 @@ Item {
         }
     }
 
-    Timer {
-        id: startupTimer
-        interval: 1500
-        repeat: false
-        onTriggered: root.ensureInstalled()
-    }
-
-    Component.onCompleted: startupTimer.start()
+    // No auto-activation: Component.onCompleted is intentionally empty to satisfy read-only activation requirement.
+    // The installer must be run manually by the user after enabling the plugin.
 }
