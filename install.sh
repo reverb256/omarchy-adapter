@@ -28,6 +28,11 @@ cp -f "$PLUGIN_DIR/bin/omarchy-rgb-mode" "$HOME_BIN/omarchy-rgb-mode"
 chmod +x "$HOME_BIN/omarchy-rgb-mode"
 echo "[omarchy-adapter] RGB toggle command → $HOME_BIN/omarchy-rgb-mode"
 
+# 3b. Install the audio-reactive party command
+cp -f "$PLUGIN_DIR/bin/omarchy-rgb-party" "$HOME_BIN/omarchy-rgb-party"
+chmod +x "$HOME_BIN/omarchy-rgb-party"
+echo "[omarchy-adapter] Party command → $HOME_BIN/omarchy-rgb-party"
+
 # 4. Render + deploy via full theme-set cycle
 CURRENT_THEME="$(cat ~/.local/state/omarchy/current/theme.name 2>/dev/null || echo "Ethereal")"
 omarchy theme set "$CURRENT_THEME" 2>&1 || {

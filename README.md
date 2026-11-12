@@ -8,6 +8,18 @@ Adapts Omarchy themes to Discord/Vencord clients and hardware RGB lighting.
 
 2. **Hardware RGB**: Applies your Omarchy theme colors to RGB devices via OpenRGB, integrating with the [OmaRGB plugin](https://github.com/ilkaydnc/omargb) bridge.
 
+## Requirements
+
+- **Omarchy Quattro** (Omarchy 4.0.0+ on Linux)
+- **Vesktop** or any Vencord-compatible client (Vesktop recommended)
+- **curl** — for fetching upstream base16-discord CSS
+- **OpenRGB** — optional, only needed for hardware RGB integration
+  - Install: `sudo pacman -S openrgb` (Omarchy) or `sudo apt install openrgb`
+  - The OpenRGB SDK server must be running: `openrgb --server`
+- **OmaRGB bridge** (`io.github.ilkaydnc.omargb`) — optional, for seamless Omarchy↔OpenRGB integration
+  - Install via `omarchy plugin add io.github.ilkaydnc.omargb`
+- **`awk`** — standard coreutils, used for color extraction from `colors.toml`
+
 ## Installation
 
 ```bash
@@ -85,7 +97,7 @@ MIT — see [LICENSE](LICENSE).
 To uninstall:
 
 ```bash
-omarchy plugin remove io.github.jkro.omarchy-adapter
+omarchy plugin remove io.github.reverb256.omarchy-adapter
 ```
 
 What remains after removal:

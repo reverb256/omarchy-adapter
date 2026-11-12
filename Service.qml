@@ -7,8 +7,8 @@ import Quickshell.Io
 //
 // This service does NOT auto-run the installer on activation (read-only requirement).
 // The user must run the installer manually once after enabling the plugin:
-//   omarchy plugin enable io.github.jkro.omarchy-adapter
-//   ~/.config/omarchy/plugins/io.github.jkro.omarchy-adapter/install.sh
+//   omarchy plugin enable io.github.reverb256.omarchy-adapter
+//   ~/.config/omarchy/plugins/io.github.reverb256.omarchy-adapter/install.sh
 //
 // After that, the hook will run on every theme change.
 
@@ -18,7 +18,7 @@ Item {
     property var shell: null
     property var manifest: null
 
-    readonly property string pluginId: (manifest && manifest.id) ? String(manifest.id) : "io.github.jkro.omarchy-adapter"
+    readonly property string pluginId: (manifest && manifest.id) ? String(manifest.id) : "io.github.reverb256.omarchy-adapter"
     readonly property string pluginDir: (manifest && manifest.__sourceDir) ? String(manifest.__sourceDir) : localPath(Qt.resolvedUrl("./"))
     readonly property string installScript: pluginDir + "/install.sh"
 

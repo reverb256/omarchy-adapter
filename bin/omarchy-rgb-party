@@ -1,0 +1,1164 @@
+#!/usr/bin/env python3
+"""omarchy-rgb-party — audio-reactive "party lights" for zephyr.
+
+Reads the system audio monitor (PipeWire) and drives:
+  * every OpenRGB device through the OpenRGB SDK server that OmaRGB owns
+    (including the Corsair K70 keyboard — the party pauses ckb-next for the
+    duration and hands the keyboard back on stop), and
+  * the Hue room named in ~/.config/omarchy/rgb-party.json.
+
+Usage:
+  omarchy-rgb-party start            start the party (detached, survives this shell)
+  omarchy-rgb-party stop             stop and restore theme colors + Hue state
+  omarchy-rgb-party toggle
+  omarchy-rgb-party status           running? + live stats
+  omarchy-rgb-party fans [CH0 CH1]   show/set Corsair Node Pro channel LED counts
+  omarchy-rgb-party probe            print the current RGB device table
+
+Part of io.github.reverb256.omarchy-adapter.  Config: ~/.config/omarchy/rgb-party.json
+Runtime files live in $XDG_RUNTIME_DIR/omarchy-rgb-party/ (ephemeral by design).
+"""
+
+from __future__ import annotations
+
+import colorsys
+import json
+import math
+import os
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+CONFIG_FILE = HOME / ".config/omarchy/rgb-party.json"
+HOOK_RGB = HOME / ".config/omarchy/hooks/theme-set.d/11-rgb.sh"
+THEME_COLORS = HOME / ".local/state/omarchy/current/theme/colors.toml"
+HUE_PLUGIN = HOME / ".config/omarchy/plugins/omarchy-philips-hue"
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "omarchy-rgb-party"
+PID_FILE = RUNTIME / "party.pid"
+LOG_FILE = RUNTIME / "party.log"
+STATUS_FILE = RUNTIME / "status.json"
+RESTORE_FILE = RUNTIME / "hue-restore.json"
+RESTORE_DONE = RUNTIME / "restore.done"
+SDK_HOST, SDK_PORT, SDK_PROTO = "127.0.0.1", 6742, 4
+CKB_VID, CKB_PID = "1b1c", "1b38"
+
+DEFAULTS = {
+    "fans": {"0": 204, "1": 204},
+    "hue_room": "Jeremy's Room",
+    "rgb_hz": 25.0,
+    "hue_hz": 7.0,
+    "hue_transition": 1,
+    "beat_sensitivity": 1.5,
+    "beat_floor": 2.4,
+    "silence_stop_s": 300,
+    "min_brightness": 0.06,
+    "palette": "theme",
+    "audio_target": "",
+    "keyboard_switch": True,
+}
+
+# --------------------------------------------------------------------- LUT
+
+
+def load_config() -> dict:
+    cfg = dict(DEFAULTS)
+    try:
+        user = json.loads(CONFIG_FILE.read_text())
+        if isinstance(user, dict):
+            cfg.update({k: v for k, v in user.items() if not k.startswith("_")})
+    except FileNotFoundError:
+        CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_FILE.write_text(json.dumps(DEFAULTS, indent=2) + "\n")
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def log(msg: str) -> None:
+    line = time.strftime("%H:%M:%S ") + msg
+    print(line, flush=True)
+
+
+# --------------------------------------------------------------- OpenRGB SDK
+
+MAGIC = b"ORGB"
+HEADER = struct.Struct("<4sIII")
+
+PKT_COUNT, PKT_DATA, PKT_VERSION, PKT_NAME = 0, 1, 40, 50
+PKT_RESCAN = 140
+PKT_RESIZE = 1000
+PKT_UPDATELEDS, PKT_UPDATEZONELEDS = 1050, 1051
+PKT_UPDATEMODE = 1101
+COLORS_PER_LED = 1
+
+
+class Reader:
+    def __init__(self, data: bytes):
+        self.d, self.p = data, 0
+
+    def take(self, fmt: str):
+        s = struct.Struct(fmt)
+        v = s.unpack_from(self.d, self.p)[0]
+        self.p += s.size
+        return v
+
+    def u16(self):
+        return self.take("<H")
+
+    def u32(self):
+        return self.take("<I")
+
+    def i32(self):
+        return self.take("<i")
+
+    def skip(self, n):
+        self.p += n
+
+    def string(self):
+        n = self.u16()
+        raw = self.d[self.p:self.p + n]
+        self.p += n
+        return raw.split(b"\0", 1)[0].decode("utf-8", "replace")
+
+    def color(self):
+        r, g, b = self.take("<B"), self.take("<B"), self.take("<B")
+        self.take("<B")
+        return (r, g, b)
+
+
+def parse_device(data: bytes, ver: int, index: int) -> dict:
+    r = Reader(data)
+    r.u32()
+    dev_type = r.i32()
+    name = r.string()
+    if ver >= 1:
+        r.string()  # vendor
+        r.string()  # description
+        r.string()  # firmware
+        r.string()  # serial
+        r.string()  # location
+    modes = []
+    num_modes = r.u16()
+    active = r.i32()
+    for i in range(num_modes):
+        m = {"index": i, "name": r.string(), "value": r.i32(), "flags": r.u32()}
+        m["speedMin"], m["speedMax"] = r.u32(), r.u32()
+        if ver >= 3:
+            m["brightnessMin"], m["brightnessMax"] = r.u32(), r.u32()
+        else:
+            m["brightnessMin"] = m["brightnessMax"] = 0
+        m["colorsMin"], m["colorsMax"] = r.u32(), r.u32()
+        m["speed"] = r.u32()
+        m["brightness"] = r.u32() if ver >= 3 else 0
+        m["direction"] = r.u32()
+        m["colorMode"] = r.u32()
+        m["colors"] = [r.color() for _ in range(r.u16())]
+        modes.append(m)
+    zones = []
+    for i in range(r.u16()):
+        z = {"index": i, "name": r.string(), "type": r.i32()}
+        z["ledsMin"], z["ledsMax"], z["ledsCount"] = r.u32(), r.u32(), r.u32()
+        r.skip(r.u16())  # matrix map
+        if ver >= 4:
+            for _ in range(r.u16()):
+                r.string()
+                r.i32()
+                r.u32()
+                r.u32()
+        if ver >= 5:
+            r.u32()
+        zones.append(z)
+    leds = []
+    for _ in range(r.u16()):
+        leds.append(r.string())
+        r.u32()
+    colors = [r.color() for _ in range(r.u16())]
+    return {
+        "index": index, "type": dev_type, "name": name, "activeMode": active,
+        "modes": modes, "zones": zones, "ledCount": len(leds), "colors": colors,
+    }
+
+
+def _str(s: str) -> bytes:
+    raw = s.encode("utf-8") + b"\0"
+    return struct.pack("<H", len(raw)) + raw
+
+
+def _col(c) -> bytes:
+    return bytes((c[0], c[1], c[2], 0))
+
+
+def mode_payload(idx: int, m: dict, ver: int) -> bytes:
+    body = struct.pack("<i", idx) + _str(m["name"]) + struct.pack("<iI", m["value"], m["flags"])
+    body += struct.pack("<II", m["speedMin"], m["speedMax"])
+    if ver >= 3:
+        body += struct.pack("<II", m["brightnessMin"], m["brightnessMax"])
+    body += struct.pack("<II", m["colorsMin"], m["colorsMax"])
+    body += struct.pack("<I", m["speed"])
+    if ver >= 3:
+        body += struct.pack("<I", m["brightness"])
+    body += struct.pack("<II", m["direction"], m["colorMode"])
+    body += struct.pack("<H", len(m["colors"])) + b"".join(_col(c) for c in m["colors"])
+    return struct.pack("<I", len(body) + 4) + body
+
+
+def leds_payload(color, n: int) -> bytes:
+    body = struct.pack("<H", n) + _col(color) * n
+    return struct.pack("<I", len(body) + 4) + body
+
+
+class Sdk:
+    def __init__(self):
+        self.sock = None
+        self.ver = 0
+
+    def connect(self):
+        self.close()
+        s = socket.create_connection((SDK_HOST, SDK_PORT), timeout=3)
+        s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        s.settimeout(5)
+        self.sock = s
+        data = self.request(0, PKT_VERSION, struct.pack("<I", SDK_PROTO), PKT_VERSION)
+        self.ver = min(SDK_PROTO, struct.unpack("<I", data[:4])[0])
+        self.send(0, PKT_NAME, b"omarchy-rgb-party\0")
+
+    def close(self):
+        if self.sock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        self.sock = None
+
+    def send(self, dev: int, pkt: int, payload: bytes = b""):
+        if self.sock is None:
+            raise ConnectionError("sdk not connected")
+        self.sock.sendall(HEADER.pack(MAGIC, dev, pkt, len(payload)) + payload)
+
+    def _recv_exact(self, n):
+        buf = b""
+        while len(buf) < n:
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                raise ConnectionError("sdk closed")
+            buf += chunk
+        return buf
+
+    def recv_packet(self):
+        m, d, p, s = HEADER.unpack(self._recv_exact(HEADER.size))
+        return d, p, (self._recv_exact(s) if s else b"")
+
+    def request(self, dev, pkt, payload=b"", expect=None):
+        self.send(dev, pkt, payload)
+        if expect is None:
+            return None
+        while True:
+            d, p, data = self.recv_packet()
+            if p == expect and (expect != PKT_DATA or d == dev):
+                return data
+
+    def drain(self):
+        """Discard unsolicited notifications (e.g. device list updated)."""
+        while True:
+            try:
+                r, _, _ = select.select([self.sock], [], [], 0)
+            except (OSError, ValueError):
+                raise ConnectionError("sdk poll failed")
+            if not r:
+                return
+            try:
+                self.sock.settimeout(0.2)
+                self.recv_packet()
+            except socket.timeout:
+                return
+            finally:
+                self.sock.settimeout(5)
+
+    def count(self):
+        return struct.unpack("<I", self.request(0, PKT_COUNT, expect=PKT_COUNT)[:4])[0]
+
+    def devices(self):
+        return [parse_device(self.request(i, PKT_DATA, struct.pack("<I", self.ver), PKT_DATA), self.ver, i)
+                for i in range(self.count())]
+
+    def fetch(self, idx: int) -> dict:
+        return parse_device(self.request(idx, PKT_DATA, struct.pack("<I", self.ver), PKT_DATA), self.ver, idx)
+
+    def resize(self, dev: int, zone: int, size: int):
+        self.send(dev, PKT_RESIZE, struct.pack("<II", zone, size))
+
+    def set_mode(self, dev: dict, mode_idx: int):
+        self.send(dev["index"], PKT_UPDATEMODE, mode_payload(mode_idx, dev["modes"][mode_idx], self.ver))
+        dev["activeMode"] = mode_idx
+
+    def update(self, dev: dict, color):
+        """All-LED solid color update; falls back to per-zone when needed."""
+        n = dev["ledCount"]
+        zones = [z for z in dev["zones"] if z["ledsCount"] > 0]
+        zone_total = sum(z["ledsCount"] for z in zones)
+        if n and n == zone_total or not zones:
+            if n:
+                self.send(dev["index"], PKT_UPDATELEDS, leds_payload(color, n))
+        else:
+            for z in zones:
+                body = struct.pack("<IH", z["index"], z["ledsCount"]) + _col(color) * z["ledsCount"]
+                self.send(dev["index"], PKT_UPDATEZONELEDS, struct.pack("<I", len(body) + 4) + body)
+
+
+def ensure_direct(sdk: Sdk, dev: dict) -> bool:
+    """Put a device into its per-LED 'Direct' mode. False when unsupported."""
+    idx = dev["activeMode"]
+    cur = dev["modes"][idx] if 0 <= idx < len(dev["modes"]) else None
+    if cur and cur["name"].strip().lower() == "direct":
+        return True
+    direct = next((m for m in dev["modes"] if m["name"].strip().lower() == "direct"), None)
+    if direct is None:
+        direct = next((m for m in dev["modes"] if m["colorMode"] == COLORS_PER_LED), None)
+    if direct is None:
+        return False
+    sdk.set_mode(dev, direct["index"])
+    return True
+
+
+def find_node_pro(sdk: Sdk):
+    try:
+        for d in sdk.devices():
+            if "lighting node pro" in d["name"].lower():
+                return d
+    except (ConnectionError, OSError):
+        pass
+    return None
+
+
+# --------------------------------------------------------- keyboard (ckb-next)
+
+def find_usb_path(vid=CKB_VID, pid=CKB_PID):
+    """USB port path of the K70, e.g. '1-6'."""
+    try:
+        for d in Path("/sys/bus/usb/devices").iterdir():
+            try:
+                if (d / "idVendor").read_text().strip() == vid and (d / "idProduct").read_text().strip() == pid:
+                    return d.name
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return None
+
+
+def ckb_stop():
+    """Pause ckb-next so OpenRGB can own the Corsair keyboard."""
+    subprocess.run(["ckb-next", "-c"], capture_output=True, timeout=10)
+    time.sleep(0.4)
+    r = subprocess.run(["sudo", "-n", "systemctl", "stop", "ckb-next-daemon"],
+                       capture_output=True, text=True, timeout=30)
+    return r.returncode == 0
+
+
+def ckb_restore():
+    subprocess.run(["sudo", "-n", "systemctl", "start", "ckb-next-daemon"],
+                   capture_output=True, timeout=30)
+    subprocess.Popen(["ckb-next", "--background"], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def kb_rebind(path):
+    """Re-enumerate the keyboard so its kernel HID nodes come back."""
+    for op, pause in (("unbind", 1.5), ("bind", 2.5)):
+        subprocess.run(["sudo", "-n", "tee", "/sys/bus/usb/drivers/usb/" + op],
+                       input=(path + "\n").encode(), capture_output=True, timeout=15)
+        time.sleep(pause)
+
+
+def find_openrgb_server_pids():
+    pids = []
+    try:
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                cmd = (entry / "cmdline").read_bytes().decode("utf-8", "replace")
+            except OSError:
+                continue
+            if "openrgb" in cmd and "--server" in cmd:
+                pids.append(int(entry.name))
+    except OSError:
+        pass
+    return pids
+
+
+def server_restart(sdk, expect=9, timeout=30.0) -> bool:
+    """Restart the OpenRGB SDK server so it re-detects devices from scratch.
+
+    Rescans are not enough: the party needs a deterministic, healthy device
+    list (and a clean end state), and a fresh server gives both."""
+    try:
+        sdk.close()
+    except Exception:  # noqa: BLE001
+        pass
+    for pid in find_openrgb_server_pids():
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        try:
+            socket.create_connection((SDK_HOST, SDK_PORT), timeout=0.5).close()
+            time.sleep(0.4)
+        except OSError:
+            break
+    time.sleep(0.5)
+    subprocess.Popen(["openrgb", "--server", "--server-port", str(SDK_PORT), "--noautoconnect"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    last = -1
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(1.0)
+        try:
+            sdk.connect()
+            n = sdk.count()
+        except (ConnectionError, OSError, struct.error):
+            last = -1
+            continue
+        if n >= expect and n == last:
+            return True
+        last = n
+    return False
+
+
+# ----------------------------------------------------------------- DSP bits
+
+FFT_N = 2048
+FS = 48000
+WIN = None
+FRAME_DT = (FFT_N // 2) / FS  # analysis hop; frames overlap 50%
+REF_ALPHA = 1 - math.exp(-FRAME_DT / 4.0)       # program-level EMA (~4 s)
+ATTACK_COEFF = 1 - math.exp(-FRAME_DT / 0.045)  # envelope attack (~45 ms)
+RELEASE_COEFF = 1 - math.exp(-FRAME_DT / 0.22)  # envelope release (~220 ms)
+HUE_COEFF = 1 - math.exp(-FRAME_DT / 0.35)      # Hue smoothing
+
+
+def bands(mono):
+    """Return (bass, low, mid, high, rms, flat) for a window of float samples.
+
+    `flat` = spectral flatness of the 30-500 Hz region: near 0 for tonal
+    kicks/notes, high for broadband hiss. The beat detector uses it to stay
+    honest on noise.
+    """
+    import numpy as np
+
+    global WIN
+    if WIN is None:
+        WIN = np.hanning(FFT_N).astype(np.float32)
+    x = mono[-FFT_N:] if len(mono) >= FFT_N else np.pad(mono, (FFT_N - len(mono), 0))
+    spec = np.abs(np.fft.rfft(x * WIN))
+    power = spec * spec
+    freqs = np.fft.rfftfreq(FFT_N, 1 / FS)
+    out = []
+    for lo, hi in ((30, 120), (120, 400), (400, 2000), (2000, 9000)):
+        sel = power[(freqs >= lo) & (freqs < hi)]
+        out.append(float(np.sqrt(sel.mean())) if sel.size else 0.0)
+    low_band = power[(freqs >= 30) & (freqs < 500)] + 1e-12
+    flat = float(np.exp(np.log(low_band).mean()) / low_band.mean())
+    rms = float(np.sqrt((x * x).mean()))
+    return out[0], out[1], out[2], out[3], rms, flat
+
+
+def hsv(h, s, v):
+    r, g, b = colorsys.hsv_to_rgb(h % 1.0, max(0.0, min(1.0, s)), max(0.0, min(1.0, v)))
+    return (int(round(r * 255)), int(round(g * 255)), int(round(b * 255)))
+
+
+def role_for(name: str, idx: int):
+    """(arc offset, brightness scale, warm-family flag) for a device."""
+    n = name.lower()
+    if "dram" in n:
+        off, scale, fg = 12, 0.55, False
+    elif "msi" in n or "motherboard" in n:
+        off, scale, fg = 0, 0.80, False
+    elif "geforce" in n or "gpu" in n:
+        off, scale, fg = 30, 0.75, False
+    elif "node pro" in n:
+        off, scale, fg = 55, 1.00, True
+    elif "k70" in n or "keyboard" in n:
+        off, scale, fg = 200, 0.85, True
+    elif "naga" in n:
+        off, scale, fg = 120, 0.60, True
+    elif "h115i" in n:
+        off, scale, fg = 150, 0.60, True
+    else:
+        off, scale, fg = 90, 0.60, True
+    return (off + idx * 8) / 360.0, scale, fg
+
+
+def load_theme_palette():
+    """(accent_hue, arc_len, sat) derived from the active Omarchy theme.
+
+    The party color engine rides the arc from the theme accent (`blue`, falling
+    back to `color13`) forward to the foreground (`foreground` / `color05`), so
+    the lights stay inside the theme's palette instead of cycling the spectrum.
+    """
+    vals = {}
+    try:
+        for line in THEME_COLORS.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line or "#" not in line:
+                continue
+            key, _, val = line.partition("=")
+            val = val.split("#")[-1].strip().strip('"').strip("'")
+            if len(val) >= 6:
+                vals[key.strip()] = val[:6]
+    except OSError:
+        pass
+
+    def hex_to_hs(c, default):
+        try:
+            c = c.lstrip("#")
+            r, g, b = (int(c[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+            h, s, _ = colorsys.rgb_to_hsv(r, g, b)
+            return h, s
+        except (AttributeError, ValueError):
+            return default
+
+    h_acc, s_acc = hex_to_hs(vals.get("blue") or vals.get("color13"), (0.658, 0.424))
+    h_fg, s_fg = hex_to_hs(vals.get("foreground") or vals.get("color05"), (0.067, 0.322))
+    arc = (h_fg - h_acc) % 1.0
+    if arc < 0.08:
+        arc = 0.08
+    sat = min(0.80, max(0.50, (s_acc + s_fg) * 0.90))
+    return h_acc, h_fg, s_acc, s_fg, arc, sat
+
+
+# ------------------------------------------------------------------ Hue glue
+
+def hue_client():
+    sys.path.insert(0, str(HUE_PLUGIN))
+    from hue_client import HueClient, HueError  # noqa: E402, F401
+    return HueClient()
+
+
+def find_room(client, name: str):
+    groups = client.get_groups()
+    for key, g in groups.items():
+        if str(g.get("name", "")).strip().lower() == name.strip().lower():
+            return g
+    return None
+
+
+# ------------------------------------------------------------------ workers
+
+def read_target(cfg) -> str:
+    """Resolve the capture target to what pw-record can actually link to.
+
+    pw-record cannot resolve '<sink>.monitor' *names*; it silently falls back
+    to the default source (on this box: the Yeti microphone, not the speakers).
+    Resolve the monitor to its pulse source id, which pw-record links exactly.
+    """
+    want = str(cfg.get("audio_target") or "").strip()
+    if not want:
+        try:
+            out = subprocess.run(["pactl", "get-default-sink"], capture_output=True, text=True, timeout=5)
+            sink = out.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            sink = ""
+        want = f"{sink}.monitor" if sink else ""
+    if not want:
+        return ""
+    try:
+        out = subprocess.run(["pactl", "list", "short", "sources"], capture_output=True, text=True, timeout=5)
+        for line in out.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2 and parts[1].strip() == want:
+                return parts[0].strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return want
+
+
+def spawn_audio(target):
+    cmd = ["pw-record"]
+    if target:
+        cmd += ["--target", target]
+    cmd += ["--rate", "48000", "--channels", "2", "--format", "s16", "-"]
+    return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+
+def write_status(state: str, extra: dict):
+    try:
+        STATUS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"state": state, "pid": os.getpid(), "ts": time.time()}
+        payload.update(extra)
+        STATUS_FILE.write_text(json.dumps(payload))
+    except OSError:
+        pass
+
+
+def rgb_restore(log_it=True):
+    if HOOK_RGB.exists():
+        try:
+            r = subprocess.run(["bash", str(HOOK_RGB)], capture_output=True, text=True, timeout=45)
+            if log_it:
+                log(f"rgb restore: hook rc={r.returncode}")
+            return r.returncode == 0
+        except (OSError, subprocess.SubprocessError) as e:
+            log(f"rgb restore failed: {e}")
+    return False
+
+
+def hue_restore(log_it=True):
+    """Restore the pre-party Hue state captured in RESTORE_FILE."""
+    try:
+        saved = json.loads(RESTORE_FILE.read_text())
+    except (OSError, ValueError):
+        return False
+    if not saved:
+        return False
+    try:
+        client = hue_client()
+    except Exception as e:  # noqa: BLE001
+        log(f"hue restore: client unavailable: {e}")
+        return False
+    for light in saved.get("lights", []):
+        body = {"on": bool(light.get("on")), "bri": max(int(light.get("bri") or 1), 1)}
+        if body["on"]:
+            if light.get("colormode") == "ct" and light.get("ct"):
+                body["ct"] = int(light["ct"])
+            else:
+                body["hue"] = int(light.get("hue") or 0)
+                body["sat"] = int(light.get("sat") or 0)
+        for attempt in (1, 2):
+            try:
+                client.put_light(light["api_id"], body)
+                break
+            except Exception:  # noqa: BLE001
+                if attempt == 2 and log_it:
+                    log(f"hue restore: light {light.get('name')} failed twice")
+                time.sleep(0.2)
+    # verify pass: zigbee group bursts can drop the last write for a stray light
+    time.sleep(1.2)
+    try:
+        current = {v["api_id"]: v for v in client.get_lights().values()}
+        reapplied = 0
+        for light in saved.get("lights", []):
+            cur = current.get(light["api_id"])
+            if cur and bool((cur.get("state") or {}).get("on")) != bool(light.get("on")):
+                client.put_light(light["api_id"],
+                                 {"on": bool(light.get("on")), "bri": max(int(light.get("bri") or 1), 1)})
+                reapplied += 1
+        if reapplied and log_it:
+            log(f"hue restore: re-applied {reapplied} light(s) after verify")
+    except Exception:  # noqa: BLE001
+        pass
+    if log_it:
+        log(f"hue restore: {len(saved.get('lights', []))} light(s)")
+    return True
+
+
+def run_worker() -> int:
+    cfg = load_config()
+    RUNTIME.mkdir(parents=True, exist_ok=True)
+    try:
+        RESTORE_DONE.unlink()
+    except FileNotFoundError:
+        pass
+    PID_FILE.write_text(str(os.getpid()))
+
+    stop = {"flag": False}
+
+    def on_signal(signum, frame):  # noqa: ARG001
+        stop["flag"] = True
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+
+    import numpy as np  # noqa: F401  (fail early, cheaply)
+
+    log(f"=== omarchy-rgb-party starting (pid {os.getpid()}) ===")
+
+    # --- Hue setup
+    hue = None
+    room = None
+    try:
+        hue = hue_client()
+        room = find_room(hue, str(cfg["hue_room"]))
+        if room is None:
+            log(f"hue: room {cfg['hue_room']!r} not found; partying RGB only")
+            hue = None
+        else:
+            lights = hue.get_lights()
+            saved = []
+            for lid in room.get("lights", []):
+                ld = lights.get(lid)
+                if not ld:
+                    continue
+                st = ld.get("state") or {}
+                saved.append({
+                    "api_id": ld["api_id"], "name": ld.get("name"),
+                    "on": bool(st.get("on")), "bri": st.get("bri") or 1,
+                    "ct": st.get("ct") or 0, "hue": st.get("hue") or 0,
+                    "sat": st.get("sat") or 0, "colormode": st.get("colormode") or "",
+                })
+            RESTORE_FILE.write_text(json.dumps({"room": room.get("name"), "lights": saved}, indent=1))
+            hue.put_group(room["control_id"], {"on": True, "bri": 150, "transitiontime": 2})
+            log(f"hue: room {room['name']!r} on ({len(saved)} lights); control {room['control_id'][:8]}...")
+    except Exception as e:  # noqa: BLE001
+        log(f"hue: unavailable ({e}); partying RGB only")
+        hue = None
+        room = None
+
+    # --- OpenRGB setup (+ keyboard takeover)
+    sdk = Sdk()
+    devices = []
+    need_connect = True
+    kb_switched = False
+    try:
+        sdk.connect()
+        if cfg.get("keyboard_switch"):
+            kb_path = find_usb_path()
+            if kb_path and ckb_stop():
+                kb_switched = True
+                time.sleep(1.0)
+                kb_rebind(kb_path)
+                if server_restart(sdk, expect=9):
+                    log("keyboard: K70 on OpenRGB (server restarted, ckb-next paused)")
+                else:
+                    log("keyboard: server restart failed; continuing without it")
+            else:
+                log("keyboard: ckb pause unavailable; keyboard stays on ckb-next")
+        devices = sdk.devices()
+        # fans: restore Node Pro channel LED counts if the server lost them
+        np_cfg = cfg.get("fans") or {}
+        for d in devices:
+            if "lighting node pro" in d["name"].lower():
+                changed = False
+                for zi, z in enumerate(d["zones"]):
+                    want = int(np_cfg.get(str(zi), 0) or 0)
+                    if want > 0 and z["ledsCount"] != want:
+                        sdk.resize(d["index"], zi, want)
+                        changed = True
+                if changed:
+                    time.sleep(0.4)
+                    d2 = sdk.fetch(d["index"])
+                    devices[d["index"]] = d2
+                    log(f"fans: resized {d['name']} channels -> "
+                        f"{[(z['index'], z['ledsCount']) for z in d2['zones']]}")
+        for d in devices:
+            if not ensure_direct(sdk, d):
+                log(f"rgb: {d['name']}: no per-LED mode; will be skipped")
+        log(f"rgb: {len(devices)} device(s) on Direct: " +
+            ", ".join(f"{d['index']}:{d['name'].split()[0]}" for d in devices))
+        need_connect = False
+    except (ConnectionError, OSError, struct.error) as e:
+        log(f"rgb: no SDK server ({e}); retrying in background")
+
+    # --- audio
+    target = read_target(cfg)
+    audio = spawn_audio(target)
+    log(f"audio: pw-record -> {target}")
+    buf = bytearray()
+    mono = np.zeros(0, dtype=np.float32)
+    last_bytes = time.monotonic()
+
+    # --- party state
+    palette = str(cfg.get("palette") or "theme").strip().lower()
+    theme_acc, theme_fg, theme_s_acc, theme_s_fg, theme_arc, theme_sat = load_theme_palette()
+    tpos = 0.0            # position within the theme arc ("cycle" palette mode)
+    log(f"palette: {palette} accent={theme_acc:.3f} fg={theme_fg:.3f} "
+        f"arc={theme_arc:.3f} sat={theme_sat:.2f}")
+    ref_bass = 1.0        # slow program-level reference (tau ~4 s)
+    prev_bass = 0.0       # previous frame's bass energy (onset rise)
+    base_hue = 0.57       # start near the theme blue
+    env = 0.0             # brightness envelope follower, 0..1
+    env_hue = 0.0         # slower follower for the Hue room
+    last_beat_f = -1e9    # frame clock of the last detected onset
+    fclock = 0.0          # deterministic frame clock (audio time)
+    beats = 0
+    silent_s = 0.0
+    last_rgb = 0.0
+    last_hue = 0.0
+    recon_at = 0.0
+    last_dev = {}
+    last_status = 0.0
+    iters = 0
+    fps_t0 = time.monotonic()
+    fps = 0.0
+    hue_fails = 0
+    hue_disabled = False
+
+    try:
+        while not stop["flag"]:
+            now = time.monotonic()
+            dt = max(1e-3, now - last_rgb) if last_rgb else 0.021
+            last_rgb = now
+
+            # ---------- audio in
+            ready, _, _ = select.select([audio.stdout.fileno()], [], [], 2.0)
+            if ready:
+                try:
+                    chunk = os.read(audio.stdout.fileno(), 32768)
+                except OSError:
+                    chunk = b""
+                if chunk:
+                    buf += chunk
+                    last_bytes = now
+                else:
+                    chunk = None
+            else:
+                chunk = None
+            if now - last_bytes > 5.0 or audio.poll() is not None:
+                log("audio: stream stalled; restarting pw-record")
+                try:
+                    audio.kill()
+                except OSError:
+                    pass
+                target = read_target(cfg)
+                audio = spawn_audio(target)
+                buf.clear()
+                last_bytes = now
+
+            while len(buf) >= FFT_N * 2:
+                frame = np.frombuffer(bytes(buf[: FFT_N * 2]), dtype="<i2").astype(np.float32) / 32768.0
+                del buf[: FFT_N * 2]
+                mono = np.concatenate([mono, frame[0::2] * 0.5 + frame[1::2] * 0.5])[-FFT_N:]
+                bass, low, mid, high, rms, flat = bands(mono)
+                iters += 1
+
+                # ---- onset detection + brightness envelope.
+                # An onset must rise frame-over-frame, spike over the slow
+                # program level, be tonally weighted (flatness), and clear an
+                # absolute floor. Relative-only tests strobe on hiss; these
+                # gates are what keep noise out of the party.
+                fclock += FRAME_DT
+                ratio = bass / (ref_bass + 1e-12)
+                rise = bass / (prev_bass + 1e-12)
+                strength = min(1.0, max(0.0, (ratio - 1.2) / 2.5))
+                if (ratio > float(cfg["beat_sensitivity"])
+                        and rise > 1.7
+                        and bass > float(cfg.get("beat_floor") or 2.4)
+                        and flat < 0.30
+                        and fclock - last_beat_f > 0.15):
+                    last_beat_f = fclock
+                    beats += 1
+                    if palette == "rainbow":
+                        base_hue += (18.0 + 30.0 * strength) / 360.0
+                    elif palette == "cycle":
+                        tpos += 0.04 + 0.06 * strength
+                prev_bass = bass
+                ref_bass += (bass - ref_bass) * REF_ALPHA
+
+                # brightness rides normalized bass energy: fast attack, slow
+                # release — this is what makes the light *feel* audio-reactive.
+                energy = min(1.0, max(0.0, (ratio - 0.6) / 2.2))
+                env += (energy - env) * (ATTACK_COEFF if energy > env else RELEASE_COEFF)
+                env_hue += (env - env_hue) * HUE_COEFF
+                if palette == "rainbow":
+                    base_hue += FRAME_DT * 4.0 / 360.0 + high * 0.0003
+                elif palette == "cycle":
+                    tpos += FRAME_DT * 0.012
+
+                loud = rms > 0.0055 or (fclock - last_beat_f) < 20.0
+                silent_s = 0.0 if loud else silent_s + FRAME_DT
+                sil_stop = float(cfg["silence_stop_s"])
+                if 0 < sil_stop < silent_s:
+                    log(f"silence for {int(silent_s)}s; stopping")
+                    stop["flag"] = True
+
+            # ---------- reconnect
+            if need_connect and now >= recon_at:
+                try:
+                    sdk.connect()
+                    devices = sdk.devices()
+                    for d in devices:
+                        ensure_direct(sdk, d)
+                    need_connect = False
+                    log(f"rgb: reconnected ({len(devices)} devices)")
+                except (ConnectionError, OSError, struct.error):
+                    recon_at = now + 2.0
+
+            # ---------- RGB out
+            if not need_connect and devices:
+                for d in devices:
+                    mi = d["activeMode"]
+                    mode = d["modes"][mi] if 0 <= mi < len(d["modes"]) else None
+                    if not mode or mode["colorMode"] != COLORS_PER_LED:
+                        continue
+                    name = d["name"].lower()
+                    interval = 0.25 if "dram" in name else (0.09 if "geforce" in name or "gpu" in name else 0.04)
+                    last = last_dev.get(d["index"], (0.0, None))
+                    off, scale, fg = role_for(d["name"], d["index"])
+                    mb = float(cfg["min_brightness"])
+                    if palette == "rainbow":
+                        dev_hue, dev_sat = base_hue + off, 0.9
+                    elif palette == "cycle":
+                        dev_hue, dev_sat = theme_acc + ((tpos + off) % 1.0) * theme_arc, theme_sat
+                    else:  # theme: static theme colors — only brightness reacts
+                        dev_hue, dev_sat = (theme_fg, theme_s_fg) if fg else (theme_acc, theme_s_acc)
+                    color = hsv(dev_hue, dev_sat, min(1.0, mb + (1.0 - mb) * env * scale))
+                    if now - last[0] < interval or color == last[1]:
+                        continue
+                    try:
+                        sdk.update(d, color)
+                        last_dev[d["index"]] = (now, color)
+                    except (ConnectionError, OSError, struct.error) as e:
+                        log(f"rgb: lost server ({e}); will retry")
+                        sdk.close()
+                        need_connect = True
+                        recon_at = now + 1.0
+                        break
+                try:
+                    sdk.drain()
+                except (ConnectionError, OSError):
+                    sdk.close()
+                    need_connect = True
+                    recon_at = now + 1.0
+
+            # ---------- Hue out
+            if (not hue_disabled) and hue is not None and room is not None and now - last_hue >= 1.0 / float(cfg["hue_hz"]):
+                last_hue = now
+                if palette == "rainbow":
+                    hue_h = (base_hue + 8.0 / 360.0) % 1.0
+                elif palette == "cycle":
+                    hue_h = (theme_acc + ((tpos + 0.05) % 1.0) * theme_arc) % 1.0
+                else:  # theme: static accent for the room
+                    hue_h = theme_acc
+                h16 = int(hue_h * 65535)
+                bri = int(max(18, min(254, 18 + 236 * env_hue)))
+                try:
+                    hue.put_group(room["control_id"], {
+                        "on": True, "hue": h16, "sat": 238, "bri": bri,
+                        "transitiontime": int(cfg.get("hue_transition") or 1),
+                    })
+                    hue_fails = 0
+                except Exception as e:  # noqa: BLE001
+                    hue_fails += 1
+                    if hue_fails == 1:
+                        log(f"hue: update failed ({type(e).__name__}: {e})")
+                    elif hue_fails == 4:
+                        try:
+                            hue = hue_client()
+                            hue_fails = 0
+                            log("hue: client rebuilt after failures")
+                        except Exception as e2:  # noqa: BLE001
+                            log(f"hue: client rebuild failed ({type(e2).__name__}: {e2})")
+                    elif hue_fails >= 40:
+                        hue_disabled = True
+                        log(f"hue: giving up for this run ({type(e).__name__}: {e})")
+
+            # ---------- status
+            if now - last_status >= 2.0:
+                last_status = now
+                fps = iters / max(1e-6, now - fps_t0) if (now - fps_t0) > 0 else 0.0
+                iters, fps_t0 = 0, now
+                write_status("running", {
+                    "fps": round(fps, 1), "beats": beats, "env": round(env, 3),
+                    "silent_s": round(silent_s, 1), "hue": (not hue_disabled) and hue is not None,
+                    "colors": {d["name"]: ("#%02x%02x%02x" % last_dev[d["index"]][1]
+                                           if last_dev.get(d["index"]) and last_dev[d["index"]][1] else None)
+                               for d in devices},
+                })
+
+    finally:
+        log("cleanup: restoring")
+        try:
+            audio.kill()
+        except Exception:  # noqa: BLE001
+            pass
+        if kb_switched:
+            try:
+                log("keyboard: restoring ckb-next")
+                ckb_restore()
+                time.sleep(2.0)
+                if server_restart(sdk, expect=8):
+                    log("keyboard: server back to 8 devices (K70 released)")
+            except Exception as e:  # noqa: BLE001
+                log(f"keyboard restore failed: {e}")
+        if hue is not None:
+            hue_restore()
+        rgb_restore()
+        RESTORE_DONE.write_text("done")
+        try:
+            PID_FILE.unlink()
+        except FileNotFoundError:
+            pass
+        write_status("stopped", {})
+        log("=== stopped ===")
+    return 0
+
+
+# --------------------------------------------------------------------- CLI
+
+def running_pid():
+    try:
+        pid = int(PID_FILE.read_text().strip())
+    except (OSError, ValueError):
+        return None
+    if pid <= 0:
+        return None
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            cmdline = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    if "omarchy-rgb-party" not in cmdline:
+        return None
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return None
+    return pid
+
+
+def cmd_start():
+    pid = running_pid()
+    if pid:
+        print(f"omarchy-rgb-party already running (pid {pid})")
+        return 0
+    RUNTIME.mkdir(parents=True, exist_ok=True)
+    with open(LOG_FILE, "ab") as logfile:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "_run"],
+                         stdin=subprocess.DEVNULL, stdout=logfile, stderr=logfile,
+                         start_new_session=True)
+    for _ in range(25):
+        time.sleep(0.2)
+        pid = running_pid()
+        if pid:
+            print(f"omarchy-rgb-party started (pid {pid}) — 'omarchy-rgb-party stop' ends it")
+            return 0
+    print("omarchy-rgb-party: did not come up; check " + str(LOG_FILE))
+    return 1
+
+
+def cmd_stop():
+    pid = running_pid()
+    if pid:
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(40):
+            time.sleep(0.2)
+            if not running_pid():
+                break
+        else:
+            os.kill(pid, signal.SIGKILL)
+            time.sleep(0.5)
+    if not RESTORE_DONE.exists() and RESTORE_FILE.exists():
+        cfg = load_config()
+        if cfg.get("keyboard_switch"):
+            ckb_restore()
+            time.sleep(2.0)
+            try:
+                sdk = Sdk()
+                server_restart(sdk, expect=8)
+                sdk.close()
+            except Exception:  # noqa: BLE001
+                pass
+        rgb_restore()
+        hue_restore()
+    print("omarchy-rgb-party stopped; theme colors restored" if pid else "omarchy-rgb-party was not running")
+    return 0
+
+
+def cmd_toggle():
+    return cmd_stop() if running_pid() else cmd_start()
+
+
+def cmd_status():
+    pid = running_pid()
+    state = {}
+    try:
+        state = json.loads(STATUS_FILE.read_text())
+    except (OSError, ValueError):
+        pass
+    if pid:
+        beats = state.get("beats")
+        fps = state.get("fps")
+        print(f"running (pid {pid}) — beats={beats} fps={fps} env={state.get('env')} "
+              f"silence={state.get('silent_s')}s hue={'on' if state.get('hue') else 'off'}")
+        colors = state.get("colors") or {}
+        for name, c in colors.items():
+            print(f"  {name}: {c}")
+    else:
+        print("not running")
+    return 0
+
+
+def cmd_fans(argv):
+    cfg = load_config()
+    sdk = Sdk()
+    try:
+        sdk.connect()
+    except (ConnectionError, OSError) as e:
+        print(f"fans: OpenRGB server unavailable ({e})")
+        return 1
+    dev = find_node_pro(sdk)
+    if dev is None:
+        print("fans: Corsair Lighting Node Pro not found")
+        return 1
+    before = [(z["index"], z["ledsCount"]) for z in dev["zones"]]
+    if argv:
+        for zi, val in enumerate(argv[:2]):
+            if val == "-":
+                continue
+            sdk.resize(dev["index"], zi, int(val))
+        time.sleep(0.4)
+        dev = sdk.fetch(dev["index"])
+        cfg["fans"] = {str(z["index"]): z["ledsCount"] for z in dev["zones"]}
+        CONFIG_FILE.write_text(json.dumps(cfg, indent=2) + "\n")
+    after = [(z["index"], z["ledsCount"]) for z in dev["zones"]]
+    print(f"Node Pro channels: before={before} after={after}")
+    if running_pid():
+        print("party running: restart it to pick up new sizes")
+    sdk.close()
+    return 0
+
+
+def cmd_probe():
+    sdk = Sdk()
+    try:
+        sdk.connect()
+    except (ConnectionError, OSError) as e:
+        print(f"probe: OpenRGB server unavailable ({e})")
+        return 1
+    for d in sdk.devices():
+        mi = d["activeMode"]
+        mode = d["modes"][mi]["name"] if 0 <= mi < len(d["modes"]) else "?"
+        uniform = d["colors"][0] if d["colors"] and len(set(d["colors"])) == 1 else None
+        col = "#%02x%02x%02x" % uniform if uniform else (
+            "#%02x%02x%02x" % max(set(d["colors"]), key=d["colors"].count) if d["colors"] else "-")
+        zones = ",".join(f"{z['name']}={z['ledsCount']}" for z in d["zones"])
+        print(f"{d['index']:>2} {d['name'][:40]:<42} {mode:<10} leds={d['ledCount']:<4} color={col}  [{zones}]")
+    sdk.close()
+    return 0
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv:
+        return cmd_status()
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "start":
+        return cmd_start()
+    if cmd == "stop":
+        return cmd_stop()
+    if cmd == "toggle":
+        return cmd_toggle()
+    if cmd == "status":
+        return cmd_status()
+    if cmd == "fans":
+        return cmd_fans(rest)
+    if cmd == "probe":
+        return cmd_probe()
+    if cmd == "_run":
+        return run_worker()
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,12 +1,12 @@
 #!/bin/bash
 # Omarchy Adapter — uninstall script
 # Cleans up the out-of-band files installed by install.sh.
-# Run this AFTER `omarchy plugin remove io.github.jkro.omarchy-adapter`
+# Run this AFTER `omarchy plugin remove io.github.reverb256.omarchy-adapter`
 # to fully clean the system.
 
 set -euo pipefail
 
-PLUGIN_DIR="$HOME/.config/omarchy/plugins/io.github.jkro.omarchy-adapter"
+PLUGIN_DIR="$HOME/.config/omarchy/plugins/io.github.reverb256.omarchy-adapter"
 HOME_THEMED="$HOME/.config/omarchy/themed"
 HOME_HOOKS="$HOME/.config/omarchy/hooks/theme-set.d"
 HOME_BIN="$HOME/.local/bin"
