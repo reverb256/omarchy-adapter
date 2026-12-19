@@ -1,0 +1,14 @@
+{
+  "_comment": "Documentation example only. The plugin does not read this file. RGB mode is one word in ~/.config/omarchy/rgb-mode.",
+  "rgbModeFile": "~/.config/omarchy/rgb-mode",
+  "rgbModeValues": [
+    "static",
+    "breathing",
+    "spectrum"
+  ],
+  "rgbModeDefault": "static",
+  "themeSource": "active Omarchy theme",
+  "discordTargets": "detected Vencord-based clients",
+  "hardwareRgb": "optional, OpenRGB plus optional OmaRGB bridge",
+  "secrets": "none"
+}
