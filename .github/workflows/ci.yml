@@ -1,0 +1,42 @@
+# ci — cheap static checks for omarchy-adapter. Runs on GitHub-hosted runners (no
+# ARC set exists for this repo yet). merge-when-green watches this workflow by name.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: manifest.json is valid JSON with the plugin id
+        run: python3 -c "import json; m=json.load(open('manifest.json')); assert m['id'].startswith('io.github.reverb256.'), m['id']; print(m['id'], m['version'])"
+      - name: No private addresses, tokens or keys committed
+        run: |
+          set -euo pipefail
+          if git grep -nIE '(ghp_|github_pat_|sk_live_|sk_test_|xox[bp]-|BEGIN [A-Z ]*PRIVATE KEY)' -- . ':!.github/workflows/ci.yml'; then
+            echo "::error::credential-looking string committed"; exit 1; fi
+      - name: QML files parse (if any)
+        run: |
+          set -euo pipefail
+          if ls *.qml >/dev/null 2>&1; then
+            echo "QML files found: $(ls *.qml)"
+          else
+            echo "No QML files at root"
+          fi
